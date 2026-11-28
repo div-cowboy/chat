@@ -113,6 +113,11 @@ const DISCORD_UNKNOWN_MESSAGE = 10_008;
 const DISCORD_THREAD_ALREADY_CREATED = 160_004;
 const HEX_64_PATTERN = /^[0-9a-f]{64}$/;
 const HEX_PATTERN = /^[0-9a-f]+$/;
+// Wait before each retry of a forwarded Gateway event. Discord doesn't resend
+// Gateway events, so a failed forward drops the event.
+const GATEWAY_FORWARD_RETRY_DELAYS_MS = [500, 1500];
+const GATEWAY_MESSAGE_EVENT_PATTERN =
+  /^GATEWAY_MESSAGE_(CREATE|UPDATE|DELETE)$/;
 
 class DiscordApiError extends Error {
   readonly code?: number;
@@ -214,6 +219,46 @@ function flatten<T>(
       .filter(Boolean)
       .join("\n\n"),
   };
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Message and channel IDs to log for a forwarded Gateway event, so a failed
+ * forward says which message was lost.
+ */
+function forwardedEventIds(event: DiscordForwardedEvent): {
+  channelId?: string;
+  messageId?: string;
+} {
+  if (typeof event.data !== "object" || event.data === null) {
+    return {};
+  }
+  const data = event.data as {
+    channel_id?: unknown;
+    id?: unknown;
+    message_id?: unknown;
+  };
+  const messageId = GATEWAY_MESSAGE_EVENT_PATTERN.test(event.type)
+    ? data.id
+    : data.message_id;
+  return {
+    ...(typeof data.channel_id === "string"
+      ? { channelId: data.channel_id }
+      : {}),
+    ...(typeof messageId === "string" ? { messageId } : {}),
+  };
+}
+
+/**
+ * The system error code behind a failed `fetch`, such as `ECONNRESET`. Node's
+ * `fetch` throws `TypeError: fetch failed` and puts the reason in `cause`.
+ */
+function errorCauseCode(error: unknown): string | undefined {
+  const cause = (error as { cause?: { code?: unknown } } | null)?.cause;
+  return typeof cause?.code === "string" ? cause.code : undefined;
 }
 
 function normalizeCredentialProvider(
@@ -2724,45 +2769,86 @@ export class DiscordAdapter implements Adapter<DiscordThreadId, unknown> {
   }
 
   /**
-   * Forward a Gateway event to the webhook endpoint.
+   * Forward a Gateway event to the webhook endpoint. Retries a network error
+   * or a 5xx response, because Discord doesn't resend Gateway events.
    */
   protected async forwardGatewayEvent(
     webhookUrl: string,
     event: DiscordForwardedEvent
   ): Promise<void> {
+    const ids = forwardedEventIds(event);
+    const maxAttempts = GATEWAY_FORWARD_RETRY_DELAYS_MS.length + 1;
+    let botToken: string;
     try {
-      const botToken = await this.resolveBotToken();
-      this.logger.debug("Forwarding Gateway event to webhook", {
+      botToken = await this.resolveBotToken();
+    } catch (error) {
+      this.logger.error("Error forwarding Gateway event", {
         type: event.type,
-        webhookUrl,
+        ...ids,
+        error: String(error),
       });
+      return;
+    }
 
-      const response = await fetch(webhookUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-discord-gateway-token": botToken,
-        },
-        body: JSON.stringify(event),
-      });
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (attempt > 1) {
+        await sleep(GATEWAY_FORWARD_RETRY_DELAYS_MS[attempt - 2] ?? 0);
+      }
+      const canRetry = attempt < maxAttempts;
+
+      let response: Response;
+      try {
+        this.logger.debug("Forwarding Gateway event to webhook", {
+          type: event.type,
+          webhookUrl,
+          attempt,
+        });
+        response = await fetch(webhookUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-discord-gateway-token": botToken,
+          },
+          body: JSON.stringify(event),
+        });
+      } catch (error) {
+        const details = {
+          type: event.type,
+          ...ids,
+          attempt,
+          error: String(error),
+          errorCode: errorCauseCode(error),
+        };
+        if (canRetry) {
+          this.logger.warn("Retrying Gateway event forward", details);
+          continue;
+        }
+        this.logger.error("Error forwarding Gateway event", details);
+        return;
+      }
 
       if (response.ok) {
         this.logger.debug("Gateway event forwarded successfully", {
           type: event.type,
+          attempt,
         });
-      } else {
-        const errorText = await response.text();
-        this.logger.error("Failed to forward Gateway event", {
-          type: event.type,
-          status: response.status,
-          error: errorText,
-        });
+        return;
       }
-    } catch (error) {
-      this.logger.error("Error forwarding Gateway event", {
+
+      const errorText = await response.text().catch(() => "");
+      const details = {
         type: event.type,
-        error: String(error),
-      });
+        ...ids,
+        attempt,
+        status: response.status,
+        error: errorText,
+      };
+      if (response.status >= 500 && canRetry) {
+        this.logger.warn("Retrying Gateway event forward", details);
+        continue;
+      }
+      this.logger.error("Failed to forward Gateway event", details);
+      return;
     }
   }
 

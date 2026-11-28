@@ -7,6 +7,7 @@ import { EventEmitter } from "node:events";
 import { NetworkError, ValidationError } from "@chat-adapter/shared";
 import {
   createMockChatInstance,
+  createMockLogger,
   mockLogger,
   threadIdContract,
 } from "@chat-adapter/tests";
@@ -5587,6 +5588,143 @@ describe("gateway forwarding", () => {
     expect(mockLogger.error).toHaveBeenCalledWith(
       "Failed to forward Gateway event",
       expect.objectContaining({ channelId: "c1", error: "Error: boom" })
+    );
+  });
+});
+
+describe("forwardGatewayEvent retries", () => {
+  class RetryingDiscordAdapter extends DiscordAdapter {
+    forwardEvent(event: Parameters<DiscordAdapter["forwardGatewayEvent"]>[1]) {
+      return this.forwardGatewayEvent("https://example.com/webhook", event);
+    }
+  }
+
+  const messageEvent = {
+    type: "GATEWAY_MESSAGE_CREATE" as const,
+    timestamp: 0,
+    data: { id: "m1", channel_id: "c1", content: "hello" },
+  };
+
+  function networkError() {
+    return new TypeError("fetch failed", {
+      cause: Object.assign(new Error("read ECONNRESET"), {
+        code: "ECONNRESET",
+      }),
+    });
+  }
+
+  function setup(fetchMock: ReturnType<typeof vi.fn>) {
+    vi.stubGlobal("fetch", fetchMock);
+    const logger = createMockLogger();
+    const adapter = new RetryingDiscordAdapter({
+      botToken: "test-token",
+      publicKey: testPublicKey,
+      applicationId: "test-app-id",
+      logger,
+    });
+    return {
+      logger,
+      forward: async (event: typeof messageEvent | Record<string, unknown>) => {
+        const done = adapter.forwardEvent(event as typeof messageEvent);
+        await vi.runAllTimersAsync();
+        await done;
+      },
+    };
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("retries a network error and forwards the event", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(networkError())
+      .mockResolvedValue(new Response("ok"));
+    const { forward, logger } = setup(fetchMock);
+
+    await forward(messageEvent);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1]?.[1]?.body).toBe(
+      JSON.stringify(messageEvent)
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      "Retrying Gateway event forward",
+      expect.objectContaining({
+        attempt: 1,
+        channelId: "c1",
+        errorCode: "ECONNRESET",
+        messageId: "m1",
+      })
+    );
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it("logs the message, channel, and error code after the last attempt fails", async () => {
+    const fetchMock = vi.fn().mockRejectedValue(networkError());
+    const { forward, logger } = setup(fetchMock);
+
+    await forward(messageEvent);
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(logger.error).toHaveBeenCalledTimes(1);
+    expect(logger.error).toHaveBeenCalledWith(
+      "Error forwarding Gateway event",
+      {
+        type: "GATEWAY_MESSAGE_CREATE",
+        channelId: "c1",
+        messageId: "m1",
+        attempt: 3,
+        error: "TypeError: fetch failed",
+        errorCode: "ECONNRESET",
+      }
+    );
+  });
+
+  it("retries a 5xx response", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("Bad Gateway", { status: 502 }))
+      .mockResolvedValue(new Response("ok"));
+    const { forward, logger } = setup(fetchMock);
+
+    await forward(messageEvent);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it("doesn't retry a 4xx response", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(
+        new Response("Invalid gateway token", { status: 401 })
+      );
+    const { forward, logger } = setup(fetchMock);
+
+    await forward({
+      type: "GATEWAY_MESSAGE_REACTION_ADD",
+      timestamp: 0,
+      data: { message_id: "m1", channel_id: "c1", user_id: "u1" },
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(logger.error).toHaveBeenCalledWith(
+      "Failed to forward Gateway event",
+      {
+        type: "GATEWAY_MESSAGE_REACTION_ADD",
+        channelId: "c1",
+        messageId: "m1",
+        attempt: 1,
+        status: 401,
+        error: "Invalid gateway token",
+      }
     );
   });
 });
