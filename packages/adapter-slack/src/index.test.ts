@@ -15405,6 +15405,103 @@ describe("native streaming outgoing mention resolution", () => {
   });
 });
 
+describe("native streaming bullet substitution", () => {
+  function createBulletStreamAdapter() {
+    const adapter = createSlackAdapter({
+      botToken: "xoxb-test-token",
+      signingSecret: "test-signing-secret",
+      logger: mockLogger,
+    });
+    (adapter as unknown as { chat: ChatInstance | null }).chat =
+      createMockChatInstance({ state: createMockState() });
+    const append = vi.fn().mockResolvedValue({ ok: true });
+    const stop = vi.fn().mockResolvedValue({
+      ok: true,
+      ts: "1234567890.111111",
+    });
+    mockClientMethod(
+      adapter,
+      "chatStream",
+      vi.fn().mockReturnValue({ append, stop })
+    );
+    return { adapter, append };
+  }
+
+  async function streamText(chunks: string[]): Promise<string> {
+    const { adapter, append } = createBulletStreamAdapter();
+    async function* stream() {
+      for (const chunk of chunks) {
+        yield chunk;
+      }
+    }
+    await adapter.stream("slack:D123:1234567890.000000", stream());
+    return append.mock.calls
+      .map(
+        (call) => (call[0] as { markdown_text?: string }).markdown_text ?? ""
+      )
+      .join("");
+  }
+
+  it("replaces mid-line bullets", async () => {
+    expect(await streamText(["Checking •• 1234\nx • 6\n"])).toBe(
+      "Checking ⦁⦁ 1234\nx ⦁ 6\n"
+    );
+  });
+
+  it("replaces bullets in inline code", async () => {
+    expect(await streamText(["Mask: `••`\n"])).toBe("Mask: `⦁⦁`\n");
+  });
+
+  it("replaces bullets that arrive in separate chunks", async () => {
+    expect(await streamText(["Checking •", "• 12", "34\n"])).toBe(
+      "Checking ⦁⦁ 1234\n"
+    );
+  });
+
+  it("replaces a bullet that starts a line without a following space", async () => {
+    expect(await streamText(["Intro\n•• 1234\n"])).toBe("Intro\n⦁⦁ 1234\n");
+  });
+
+  it("keeps bullets used as list markers", async () => {
+    expect(
+      await streamText(["Steps:\n• one\n  • nested • dot\n> • quoted\n"])
+    ).toBe("Steps:\n• one\n  • nested ⦁ dot\n> • quoted\n");
+  });
+
+  it("keeps a list marker whose item arrives in a later chunk", async () => {
+    expect(await streamText(["Steps:\n• ", "one\n"])).toBe("Steps:\n• one\n");
+  });
+
+  it("replaces every bullet in fenced code", async () => {
+    expect(await streamText(["```\n• a • b\n```\n"])).toBe(
+      "```\n⦁ a ⦁ b\n```\n"
+    );
+  });
+
+  it("keeps bullets on the non-streaming post path", async () => {
+    const adapter = createSlackAdapter({
+      botToken: "xoxb-test-token",
+      signingSecret: "test-signing-secret",
+      logger: mockLogger,
+    });
+    (adapter as unknown as { chat: ChatInstance | null }).chat =
+      createMockChatInstance({ state: createMockState() });
+    mockClientMethod(
+      adapter,
+      "chat.postMessage",
+      vi.fn().mockResolvedValue({ ok: true, ts: "1234567890.999999" })
+    );
+
+    await adapter.postMessage("slack:C123:1234567890.000000", {
+      markdown: "Checking •• 1234",
+    });
+
+    expect(getClient(adapter).chat.postMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ markdown_text: "Checking •• 1234" })
+    );
+  });
+});
+
 describe("feedbackButtons", () => {
   function createStreamAdapter(
     feedbackButtons?: SlackAdapterConfig["feedbackButtons"]

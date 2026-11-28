@@ -419,6 +419,38 @@ function closesFence(fence: OpenFence, line: string): boolean {
 }
 
 /**
+ * Slack's native streaming rewrites every U+2022 BULLET in `markdown_text` to
+ * "-", even mid-line and inside code, and documents no escape for it. The
+ * stream sends U+2981 Z NOTATION SPOT instead, which looks almost the same
+ * and which Slack renders as written. Other paths keep U+2022.
+ */
+const STREAM_BULLET_PATTERN = /•/g;
+const STREAM_BULLET_SUBSTITUTE = "⦁";
+/** Line content before a list marker: indentation and blockquote markers. */
+const LIST_MARKER_PREFIX_PATTERN = /^(?:[ \t]*>)*[ \t]*$/;
+
+/**
+ * `line.slice(from)` with each U+2022 BULLET replaced for Slack's native
+ * stream. A bullet that starts a line and is followed by a space stays, since
+ * it reads as a list item. In fenced code (`literal`), every bullet is
+ * replaced.
+ */
+function substituteStreamBullets(
+  line: string,
+  from: number,
+  literal: boolean
+): string {
+  return line.slice(from).replace(STREAM_BULLET_PATTERN, (bullet, offset) => {
+    const at = from + offset;
+    const isListMarker =
+      !literal &&
+      (line[at + 1] === " " || line[at + 1] === "\t") &&
+      LIST_MARKER_PREFIX_PATTERN.test(line.slice(0, at));
+    return isListMarker ? bullet : STREAM_BULLET_SUBSTITUTE;
+  });
+}
+
+/**
  * Index in `text` to cut a stream segment at: after the last paragraph break
  * when there is one, otherwise after the last line break (0 when none).
  */
@@ -6172,12 +6204,17 @@ export class SlackAdapter implements Adapter<SlackThreadId, unknown> {
           committable.lastIndexOf("\n", resolvedSourceDone - 1) + 1;
         const newlineAt = committable.indexOf("\n", resolvedSourceDone);
         const lineEnd = newlineAt === -1 ? committable.length : newlineAt + 1;
-        const piece = committable.slice(resolvedSourceDone, lineEnd);
         const line = committable.slice(
           lineStart,
           newlineAt === -1 ? lineEnd : newlineAt
         );
-        if (fences.open || FENCE_LINE_PATTERN.test(line)) {
+        const literal = Boolean(fences.open) || FENCE_LINE_PATTERN.test(line);
+        const piece = substituteStreamBullets(
+          committable.slice(lineStart, lineEnd),
+          resolvedSourceDone - lineStart,
+          literal
+        );
+        if (literal) {
           // Fence delimiters and fenced content are literal.
           resolvedCommitted += piece;
         } else {
