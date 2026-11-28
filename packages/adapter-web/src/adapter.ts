@@ -52,14 +52,8 @@ export interface WebThreadIdData {
 
 const ADAPTER_NAME = "web";
 
-/** Default thread id derivation: `web:{userId}:{conversationId}`. */
-const defaultThreadIdFor = (args: {
-  user: WebUser;
-  conversationId: string;
-}): string => `${ADAPTER_NAME}:${args.user.id}:${args.conversationId}`;
-
 export class WebAdapter implements Adapter<WebThreadIdData, WebMessage> {
-  readonly name = ADAPTER_NAME;
+  readonly name: string;
   readonly userName: string;
   readonly persistMessageHistory: boolean;
   readonly lockScope = "thread" as const;
@@ -82,6 +76,14 @@ export class WebAdapter implements Adapter<WebThreadIdData, WebMessage> {
         "getUser is required — supply a function that resolves the user from the inbound Request"
       );
     }
+    const name = opts.name ?? ADAPTER_NAME;
+    if (typeof name !== "string" || name === "" || name.includes(":")) {
+      throw new ValidationError(
+        ADAPTER_NAME,
+        `Invalid name "${String(name)}". Use a non-empty string without ":".`
+      );
+    }
+    this.name = name;
     this.userName = opts.userName;
     const protocolName = opts.protocol ?? "ai-sdk";
     if (!Object.hasOwn(webProtocols, protocolName)) {
@@ -92,7 +94,10 @@ export class WebAdapter implements Adapter<WebThreadIdData, WebMessage> {
     }
     this.protocol = webProtocols[protocolName];
     this.resolveUser = opts.getUser;
-    this.threadIdFor = opts.threadIdFor ?? defaultThreadIdFor;
+    // Default: `{name}:{userId}:{conversationId}`.
+    this.threadIdFor =
+      opts.threadIdFor ??
+      (({ user, conversationId }) => `${name}:${user.id}:${conversationId}`);
     // Default true: with no platform-side message API, the only way for
     // chat-sdk handlers to see prior turns (via thread/channel.messages) is
     // through the configured state adapter. The request body's `messages[]`
@@ -132,7 +137,7 @@ export class WebAdapter implements Adapter<WebThreadIdData, WebMessage> {
     }
     if (user.id.includes(":")) {
       // Thread ids embed the user id between `:` delimiters
-      // (`web:{userId}:{conversationId}`); a colon in the userId would
+      // (`{name}:{userId}:{conversationId}`); a colon in the userId would
       // corrupt the round-trip through decodeThreadId.
       this.logger.error("getUser returned id with reserved ':' character", {
         userId: user.id,
@@ -242,12 +247,12 @@ export class WebAdapter implements Adapter<WebThreadIdData, WebMessage> {
   }
 
   encodeThreadId(data: WebThreadIdData): string {
-    return `${ADAPTER_NAME}:${data.userId}:${data.conversationId}`;
+    return `${this.name}:${data.userId}:${data.conversationId}`;
   }
 
   decodeThreadId(threadId: string): WebThreadIdData {
     const parts = threadId.split(":");
-    if (parts.length < 3 || parts[0] !== ADAPTER_NAME) {
+    if (parts.length < 3 || parts[0] !== this.name) {
       throw new ValidationError(
         ADAPTER_NAME,
         `Invalid web thread id: ${threadId}`

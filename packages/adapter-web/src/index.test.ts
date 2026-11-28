@@ -226,6 +226,67 @@ describe("WebAdapter — thread id encoding", () => {
   });
 });
 
+describe("WebAdapter — custom name", () => {
+  it("uses the name for adapter.name and the thread id prefix", () => {
+    const adapter = createWebAdapter({
+      name: "support",
+      userName: "testbot",
+      getUser: () => TEST_USER,
+    });
+    const data = { userId: "u-test", conversationId: "abc-123" };
+    expect(adapter.name).toBe("support");
+    expect(adapter.encodeThreadId(data)).toBe("support:u-test:abc-123");
+    expect(adapter.decodeThreadId("support:u-test:abc-123")).toEqual(data);
+    expect(() => adapter.decodeThreadId("web:u-test:abc-123")).toThrow(
+      ValidationError
+    );
+  });
+
+  it.each(["", "a:b", ":"])("rejects the invalid name %j", (name) => {
+    expect(() =>
+      createWebAdapter({ name, userName: "testbot", getUser: () => TEST_USER })
+    ).toThrow(ValidationError);
+  });
+
+  it("gives two web adapters separate threads that chat.thread() resolves", async () => {
+    const support = createWebAdapter({
+      name: "support",
+      userName: "testbot",
+      getUser: () => TEST_USER,
+    });
+    const sales = createWebAdapter({
+      name: "sales",
+      userName: "testbot",
+      getUser: () => TEST_USER,
+    });
+    const chat = new Chat({
+      userName: "testbot",
+      adapters: { support, sales },
+      state: createMemoryState(),
+    });
+    const threadIds: string[] = [];
+    chat.onDirectMessage(async (thread) => {
+      threadIds.push(thread.id);
+      await thread.post("ok");
+    });
+
+    for (const key of ["support", "sales"] as const) {
+      const response = await chat.webhooks[key](
+        makeWebRequest({
+          id: "conv-1",
+          messages: [makeUserMessage("hi", `m-${key}`)],
+        })
+      );
+      expect(response.status).toBe(200);
+      await readSseEvents(response);
+    }
+
+    expect(threadIds).toEqual(["support:u-test:conv-1", "sales:u-test:conv-1"]);
+    expect(chat.thread("support:u-test:conv-1").adapter).toBe(support);
+    expect(chat.thread("sales:u-test:conv-1").adapter).toBe(sales);
+  });
+});
+
 describe("WebAdapter.handleWebhook — input validation", () => {
   it("returns 400 on invalid JSON", async () => {
     const { chat } = buildChat({});

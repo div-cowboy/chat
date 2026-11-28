@@ -160,6 +160,12 @@ The resolved `user.id` is embedded in the Chat SDK thread ID. IDs containing `:`
       description:
         "Resolves the user from the inbound HTTP request. Returning `null` produces HTTP 401. This is the security boundary for the Web adapter.",
     },
+    name: {
+      type: "string",
+      default: '"web"',
+      description:
+        "Adapter name, used as `adapter.name` and the thread ID prefix. Set it to the key you register the adapter under. Must not contain `:`.",
+    },
     protocol: {
       type: '"ai-sdk" | "ag-ui"',
       default: '"ai-sdk"',
@@ -175,7 +181,7 @@ The resolved `user.id` is embedded in the Chat SDK thread ID. IDs containing `:`
     threadIdFor: {
       type: "({ user, conversationId }) => string",
       description:
-        "Override how thread ids are derived. Default: `web:{user.id}:{conversationId}`.",
+        "Override how thread ids are derived. Default: `{name}:{user.id}:{conversationId}`.",
     },
     logger: {
       type: "Logger",
@@ -389,6 +395,8 @@ By default, each client conversation maps to one Chat SDK thread:
 web:{user.id}:{conversationId}
 ```
 
+The `web` prefix is the adapter name. See [Multiple Web adapters](#multiple-web-adapters) to change it.
+
 `conversationId` is the `id` field AI SDK's `useChat` sends in its request body, or the `threadId` field with `"ag-ui"`. If your client supplies one (`useChat({ id: "support-chat" })` or TanStack AI's `useChat({ threadId: "support-chat" })`), it's reused across reloads; otherwise the client or adapter generates one. A conversation ID that isn't a string, or that contains `:`, gets HTTP 400.
 
 Override `threadIdFor` to use a single thread per user:
@@ -408,6 +416,22 @@ adapter.encodeThreadId({ userId: "u1", conversationId: "abc" });
 // → "web:u1:abc"
 adapter.decodeThreadId("web:u1:abc");
 // → { userId: "u1", conversationId: "abc" }
+```
+
+### Multiple Web adapters
+
+The adapter name is the first part of every thread ID, and `Chat` uses it to find the adapter for a thread. Set `name` to the key you register the adapter under, so two Web adapters get separate threads and `chat.thread()` resolves both:
+
+```typescript
+const bot = new Chat({
+  userName: "mybot",
+  adapters: {
+    support: createWebAdapter({ name: "support", userName: "mybot", getUser }),
+    sales: createWebAdapter({ name: "sales", userName: "mybot", getUser }),
+  },
+  state,
+});
+// Thread IDs: "support:{user.id}:{conversationId}" and "sales:{user.id}:{conversationId}"
 ```
 
 ## Feature support

@@ -211,6 +211,8 @@ By default, each `useChat` conversation maps to one chat-sdk thread:
 web:{user.id}:{conversationId}
 ```
 
+The `web` prefix is the adapter name. See [Multiple Web adapters](#multiple-web-adapters) to change it.
+
 `conversationId` is the `id` field AI SDK's useChat sends in its request body, or the `threadId` field with `protocol: "ag-ui"`. If your client supplies one (`useChat({ id: "support-chat" })`), it's reused across reloads; otherwise a fresh id is generated per request. A conversation id that isn't a string, or that contains `:`, is rejected with HTTP 400.
 
 `channel.messages` and `thread.messages` are equivalent on web — the channel id is the thread id. This avoids cross-conversation bleed when `persistMessageHistory` is enabled and the same user has multiple useChat conversations open.
@@ -232,6 +234,22 @@ adapter.encodeThreadId({ userId: "u1", conversationId: "abc" });
 // → "web:u1:abc"
 adapter.decodeThreadId("web:u1:abc");
 // → { userId: "u1", conversationId: "abc" }
+```
+
+### Multiple Web adapters
+
+The adapter name is the first part of every thread id, and `Chat` uses it to find the adapter for a thread. Set `name` to the key you register the adapter under, so two Web adapters get separate threads and `chat.thread()` resolves both:
+
+```typescript
+const bot = new Chat({
+  userName: "mybot",
+  adapters: {
+    support: createWebAdapter({ name: "support", userName: "mybot", getUser }),
+    sales: createWebAdapter({ name: "sales", userName: "mybot", getUser }),
+  },
+  state,
+});
+// Thread ids: "support:{user.id}:{conversationId}" and "sales:{user.id}:{conversationId}"
 ```
 
 ## Streaming
@@ -340,9 +358,10 @@ Unlike the React helper, Vue and Svelte return the `Chat` instance directly. Acc
 |--------|----------|-------------|
 | `userName` | Yes | Bot username. Required by chat-sdk for mention detection (`@username`) and seeds the bot identity for assistant messages. |
 | `getUser` | Yes | `(request: Request) => WebUser \| null \| Promise<WebUser \| null>`. Resolves the user from the inbound HTTP request. Returning `null` produces HTTP 401. |
+| `name` | No | Adapter name, used as `adapter.name` and the thread id prefix. Set it to the key you register the adapter under. Must not contain `:`. Default: `"web"`. |
 | `protocol` | No | `"ai-sdk"` (default) or `"ag-ui"`. Wire protocol for requests and streamed responses. Use `"ag-ui"` for TanStack AI and other AG-UI clients. |
 | `persistMessageHistory` | No | Persist incoming message history in the configured state adapter. Default: `true`. |
-| `threadIdFor` | No | Derive a chat-sdk thread id from the resolved user and the useChat conversation id. Default: `web:{user.id}:{conversationId}`. |
+| `threadIdFor` | No | Derive a chat-sdk thread id from the resolved user and the useChat conversation id. Default: `{name}:{user.id}:{conversationId}`. |
 | `logger` | No | Logger instance (defaults to `ConsoleLogger("info")`). |
 
 ## Features

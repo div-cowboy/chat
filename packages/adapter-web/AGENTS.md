@@ -87,7 +87,7 @@ Server entry (`@chat-adapter/web` → `src/index.ts`):
 
 - `createWebAdapter(config)` — primary factory. Required:
   `userName` (bot name) and `getUser(request)` resolver. Optional:
-  `protocol`, `persistMessageHistory`, `threadIdFor`, `logger`.
+  `name`, `protocol`, `persistMessageHistory`, `threadIdFor`, `logger`.
 - `WebAdapter` class: implements `Adapter<WebThreadIdData, WebMessage>`.
   Public methods: `handleWebhook` (mounted at `/api/chat` etc.),
   `postMessage`, `editMessage`, `deleteMessage`, `addReaction`,
@@ -111,8 +111,13 @@ React entry (`@chat-adapter/web/react` → `src/react/index.ts`):
 ## Thread ID format
 
 ```
-web:{user.id}:{conversationId}
+{name}:{user.id}:{conversationId}
 ```
+
+`name` is the adapter name (config `name`, default `"web"`). `Chat`
+resolves a thread by the part of its id before the first `:`, so
+`name` must match the key the adapter is registered under and must not
+contain `:`. `encodeThreadId` and `decodeThreadId` use it too.
 
 `user.id` comes from `getUser(request)`. `conversationId` is the
 `id` field AI SDK's useChat sends in its request body (`threadId` with
@@ -145,7 +150,7 @@ chat route (typically `/api/chat`). It:
    resubmits) get HTTP 400. So does a conversation id (`id` or
    `threadId`) that is present but not a string.
 3. Resolves the thread id via `threadIdFor` (default
-   `web:{user.id}:{conversationId}`).
+   `{name}:{user.id}:{conversationId}`).
 4. Routes to `chat.processMessage` with `deduplicate: false`, which
    persists the message into the configured state adapter when
    `persistMessageHistory: true`. Web requests are never redelivered,
