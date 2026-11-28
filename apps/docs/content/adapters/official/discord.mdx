@@ -157,6 +157,11 @@ Set `DISCORD_BOT_TOKEN`, `DISCORD_PUBLIC_KEY`, and `DISCORD_APPLICATION_ID` from
       description:
         "Parent channel IDs whose non-bot messages, including messages in child threads, trigger mention handlers without an @mention. Top-level messages use the adapter's normal per-message Discord thread. Auto-detected from `DISCORD_RESPOND_TO_CHANNEL_IDS` (comma-separated). Defaults to `[]`.",
     },
+    ignoreOtherChannels: {
+      type: "boolean",
+      description:
+        "Drop guild messages outside `respondToChannelIds` and their child threads before the adapter creates a Discord thread or calls a handler. A message in another channel is ignored even when it mentions the bot. DMs, slash commands, and component interactions are not affected. With an empty `respondToChannelIds`, every guild message is ignored. Defaults to `false`.",
+    },
     respondToGlobalMentions: {
       type: "boolean",
       description:

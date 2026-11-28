@@ -48,6 +48,8 @@ export interface DiscordAdapterConfig {
   botToken?: string | (() => string | Promise<string>);
   /** Render Discord card content as embeds or Components v2. Defaults to DiscordContentFormat.Embeds. */
   contentFormat?: DiscordContentFormat;
+  /** Ignore guild messages outside `respondToChannelIds` and their child threads, before the adapter creates a Discord thread or calls any handler. DMs, slash commands, and component interactions are not affected. Defaults to false. */
+  ignoreOtherChannels?: boolean;
   /** Return interaction flags for the initial deferred slash command response. */
   interactionFlags?: (
     context: DiscordInteractionFlagsContext

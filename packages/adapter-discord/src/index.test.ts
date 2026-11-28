@@ -7,6 +7,7 @@ import { EventEmitter } from "node:events";
 import { NetworkError, ValidationError } from "@chat-adapter/shared";
 import {
   createMockChatInstance,
+  createMockLogger,
   mockLogger,
   threadIdContract,
 } from "@chat-adapter/tests";
@@ -243,6 +244,20 @@ describe("constructor env var resolution", () => {
       (adapter as unknown as { respondToChannelIds: string[] })
         .respondToChannelIds
     ).toEqual(["channel1", "channel2"]);
+  });
+
+  it("warns when ignoreOtherChannels is set without respondToChannelIds", () => {
+    const logger = createMockLogger();
+    new DiscordAdapter({
+      botToken: "test-token",
+      publicKey: testPublicKey,
+      applicationId: "test-app-id",
+      logger,
+      ignoreOtherChannels: true,
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.stringContaining("every guild message is ignored")
+    );
   });
 
   it("should default logger when not provided", () => {
@@ -655,6 +670,47 @@ describe("handleWebhook - APPLICATION_COMMAND", () => {
         command: "/Report message",
         text: "",
         channelId: "discord:guild123:channel456",
+      }),
+      undefined
+    );
+  });
+
+  it("handles slash commands outside respondToChannelIds with ignoreOtherChannels", async () => {
+    const commandAdapter = createDiscordAdapter({
+      botToken: "test-token",
+      publicKey: testPublicKey,
+      applicationId: "test-app-id",
+      logger: mockLogger,
+      respondToChannelIds: ["channel456"],
+      ignoreOtherChannels: true,
+    });
+    const chat = createMockChatInstance();
+    await commandAdapter.initialize(chat);
+
+    const body = JSON.stringify({
+      type: InteractionType.ApplicationCommand,
+      id: "interaction123",
+      application_id: "test-app-id",
+      token: "interaction-token",
+      version: 1,
+      guild_id: "guild123",
+      channel_id: "other",
+      member: {
+        user: { id: "user789", username: "testuser", discriminator: "0001" },
+        roles: [],
+        joined_at: "2021-01-01T00:00:00.000Z",
+      },
+      data: { id: "cmd123", name: "test", type: 1 },
+    });
+
+    const response = await commandAdapter.handleWebhook(
+      createWebhookRequest(body)
+    );
+    expect(response.status).toBe(200);
+    expect(chat.processSlashCommand).toHaveBeenCalledWith(
+      expect.objectContaining({
+        command: "/test",
+        channelId: "discord:guild123:other",
       }),
       undefined
     );
@@ -4590,6 +4646,102 @@ describe("legacy gateway interactions", () => {
     );
   });
 
+  describe("with ignoreOtherChannels", () => {
+    const baseMessage = {
+      content: "Hi <@test-app-id>",
+      author: {
+        id: "user789",
+        username: "testuser",
+        displayName: "Test User",
+        bot: false,
+      },
+      mentions: { everyone: false, roles: [], has: () => true },
+      createdAt: new Date("2021-01-01T00:00:00.000Z"),
+      editedAt: null,
+      attachments: [],
+    };
+
+    async function setup() {
+      const adapter = new TestGatewayDiscordAdapter({
+        botToken: "test-token",
+        publicKey: testPublicKey,
+        applicationId: "test-app-id",
+        logger: mockLogger,
+        respondToChannelIds: ["channel456"],
+        ignoreOtherChannels: true,
+      });
+      const fetchSpy = vi
+        .spyOn(adapter as any, "discordFetch")
+        .mockResolvedValue(
+          new Response(JSON.stringify({ id: "thread789", name: "Thread" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      const chat = createMockChatInstance();
+      await adapter.initialize(chat);
+      const client = createGatewayClient();
+      adapter.listen(client);
+      return { chat, client, fetchSpy };
+    }
+
+    it("drops mentions in other channels and their threads", async () => {
+      const { chat, client, fetchSpy } = await setup();
+
+      client.emit(Events.MessageCreate, {
+        ...baseMessage,
+        id: "msg1",
+        channelId: "other",
+        guildId: "guild1",
+        channel: { isThread: () => false },
+      });
+      client.emit(Events.MessageCreate, {
+        ...baseMessage,
+        id: "msg2",
+        channelId: "thread000",
+        guildId: "guild1",
+        channel: { isThread: () => true, parentId: "other" },
+      });
+      await waitForGatewayHandlers();
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(chat.handleIncomingMessage).not.toHaveBeenCalled();
+    });
+
+    it("keeps messages in allowlisted channels and DMs", async () => {
+      const { chat, client, fetchSpy } = await setup();
+
+      client.emit(Events.MessageCreate, {
+        ...baseMessage,
+        id: "msg1",
+        channelId: "channel456",
+        guildId: "guild1",
+        channel: { isThread: () => false },
+      });
+      client.emit(Events.MessageCreate, {
+        ...baseMessage,
+        id: "msg2",
+        channelId: "dm123",
+        guildId: null,
+        mentions: { everyone: false, roles: [], has: () => false },
+        channel: { isThread: () => false },
+      });
+      await waitForGatewayHandlers();
+
+      expect(fetchSpy).toHaveBeenCalledOnce();
+      expect(chat.handleIncomingMessage).toHaveBeenCalledWith(
+        expect.anything(),
+        "discord:guild1:channel456:thread789",
+        expect.objectContaining({ isMention: true })
+      );
+      expect(chat.handleIncomingMessage).toHaveBeenCalledWith(
+        expect.anything(),
+        "discord:@me:dm123",
+        expect.anything()
+      );
+    });
+  });
+
   it("handles component interactions from the gateway", async () => {
     const adapter = new TestGatewayDiscordAdapter({
       botToken: "test-token",
@@ -5153,6 +5305,103 @@ describe("handleForwardedMessage - thread handling", () => {
       adapter,
       "discord:guild1:channel456:thread789",
       expect.objectContaining({ isMention: undefined })
+    );
+  });
+
+  it("drops forwarded messages outside respondToChannelIds with ignoreOtherChannels", async () => {
+    const adapter = createDiscordAdapter({
+      botToken: "test-token",
+      publicKey: testPublicKey,
+      applicationId: "test-app-id",
+      logger: mockLogger,
+      respondToChannelIds: ["channel456"],
+      ignoreOtherChannels: true,
+    });
+    const fetchSpy = vi
+      .spyOn(adapter as any, "discordFetch")
+      .mockImplementation(async (...args: unknown[]) => {
+        const path = args[0] as string;
+        const body =
+          path === "/channels/thread000"
+            ? { id: "thread000", type: 11, parent_id: "other" }
+            : { id: "thread789", name: "Thread" };
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      });
+    const chat = createMockChatInstance();
+    await adapter.initialize(chat);
+
+    const forward = (data: Record<string, unknown>) =>
+      adapter.handleWebhook(
+        new Request("https://example.com/webhook", {
+          method: "POST",
+          headers: {
+            "x-discord-gateway-token": "test-token",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            type: "GATEWAY_MESSAGE_CREATE",
+            timestamp: Date.now(),
+            data,
+          }),
+        })
+      );
+    const mention = {
+      guild_id: "guild1",
+      content: "<@test-app-id> hello",
+      timestamp: "2021-01-01T00:00:00.000Z",
+      author: { id: "user789", username: "testuser", bot: false },
+      mentions: [{ id: "test-app-id", username: "bot" }],
+      attachments: [],
+    };
+
+    // A mention in another channel, and in threads of another channel, with
+    // and without the parent the forwarder adds.
+    await forward({ ...mention, id: "msg1", channel_id: "other" });
+    await forward({
+      ...mention,
+      id: "msg2",
+      channel_id: "thread000",
+      thread: { id: "thread000", parent_id: "other" },
+    });
+    await forward({
+      ...mention,
+      id: "msg3",
+      channel_id: "thread000",
+      channel_type: 11,
+    });
+
+    expect(fetchSpy).toHaveBeenCalledOnce();
+    expect(fetchSpy).toHaveBeenCalledWith("/channels/thread000", "GET");
+    expect(chat.handleIncomingMessage).not.toHaveBeenCalled();
+
+    await forward({ ...mention, id: "msg4", channel_id: "channel456" });
+    await forward({
+      ...mention,
+      id: "msg5",
+      guild_id: undefined,
+      channel_id: "dm123",
+      mentions: [],
+    });
+
+    expect(fetchSpy).toHaveBeenCalledWith(
+      "/channels/channel456/messages/msg4/threads",
+      "POST",
+      expect.anything()
+    );
+    expect(chat.handleIncomingMessage).toHaveBeenNthCalledWith(
+      1,
+      adapter,
+      "discord:guild1:channel456:thread789",
+      expect.objectContaining({ isMention: true })
+    );
+    expect(chat.handleIncomingMessage).toHaveBeenNthCalledWith(
+      2,
+      adapter,
+      "discord:@me:dm123",
+      expect.anything()
     );
   });
 });

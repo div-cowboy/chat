@@ -239,6 +239,7 @@ export class DiscordAdapter implements Adapter<DiscordThreadId, unknown> {
   protected readonly mentionRoleIds: string[];
   protected readonly contentFormat: DiscordContentFormat;
   protected readonly respondToChannelIds: string[];
+  protected readonly ignoreOtherChannels: boolean;
   protected readonly respondToGlobalMentions: boolean;
   protected readonly interactionFlags?: DiscordAdapterConfig["interactionFlags"];
   protected chat: ChatInstance | null = null;
@@ -327,11 +328,18 @@ export class DiscordAdapter implements Adapter<DiscordThreadId, unknown> {
             id.trim()
           )
         : []);
+    this.ignoreOtherChannels = config.ignoreOtherChannels ?? false;
     this.respondToGlobalMentions = config.respondToGlobalMentions ?? false;
     this.contentFormat = contentFormat;
     this.interactionFlags = config.interactionFlags;
     this.logger = config.logger ?? new ConsoleLogger("info").child("discord");
     this.userName = config.userName ?? "bot";
+
+    if (this.ignoreOtherChannels && this.respondToChannelIds.length === 0) {
+      this.logger.warn(
+        "ignoreOtherChannels is set but respondToChannelIds is empty, so every guild message is ignored"
+      );
+    }
 
     // Validate public key format
     if (this.publicKey && !HEX_64_PATTERN.test(this.publicKey)) {
@@ -1046,6 +1054,22 @@ export class DiscordAdapter implements Adapter<DiscordThreadId, unknown> {
   }
 
   /**
+   * Whether `ignoreOtherChannels` drops a message. DMs have no guild and are
+   * never dropped. `parentChannelId` is the channel itself, or the parent
+   * channel for a message in a thread.
+   */
+  protected isIgnoredChannel(
+    guildId: string | null | undefined,
+    parentChannelId: string
+  ): boolean {
+    return (
+      this.ignoreOtherChannels &&
+      Boolean(guildId) &&
+      !this.respondToChannelIds.includes(parentChannelId)
+    );
+  }
+
+  /**
    * Handle a forwarded MESSAGE_CREATE event.
    */
   protected async handleForwardedMessage(
@@ -1089,6 +1113,17 @@ export class DiscordAdapter implements Adapter<DiscordThreadId, unknown> {
           channelId,
         });
       }
+    }
+
+    if (this.isIgnoredChannel(data.guild_id, parentChannelId)) {
+      this.logger.debug(
+        "Ignoring forwarded message outside respondToChannelIds",
+        {
+          channelId: parentChannelId,
+          messageId: data.id,
+        }
+      );
+      return;
     }
 
     // Check if bot is mentioned (by user ID or configured role IDs)
@@ -2466,6 +2501,17 @@ export class DiscordAdapter implements Adapter<DiscordThreadId, unknown> {
         return;
       }
 
+      const parentChannelId = message.channel.isThread()
+        ? (message.channel.parentId ?? message.channelId)
+        : message.channelId;
+      if (this.isIgnoredChannel(message.guildId, parentChannelId)) {
+        this.logger.debug("Ignoring message outside respondToChannelIds", {
+          channelId: parentChannelId,
+          messageId: message.id,
+        });
+        return;
+      }
+
       // Check if we're mentioned (by user ID or configured role IDs).
       // @everyone/@here only count when respondToGlobalMentions is enabled.
       const isUserMentioned = message.mentions.has(client.user?.id ?? "", {
@@ -2478,11 +2524,8 @@ export class DiscordAdapter implements Adapter<DiscordThreadId, unknown> {
         );
       const isEveryoneMentioned =
         this.respondToGlobalMentions && message.mentions.everyone;
-      const isChannelAllowlisted = this.respondToChannelIds.includes(
-        message.channel.isThread()
-          ? (message.channel.parentId ?? message.channelId)
-          : message.channelId
-      );
+      const isChannelAllowlisted =
+        this.respondToChannelIds.includes(parentChannelId);
       const isMentioned =
         isUserMentioned ||
         isRoleMentioned ||
@@ -2634,14 +2677,20 @@ export class DiscordAdapter implements Adapter<DiscordThreadId, unknown> {
     packet: DiscordRawGatewayPacket
   ): Promise<void> {
     let data = packet.d;
-    if (packet.t === "MESSAGE_CREATE" && this.respondToChannelIds.length > 0) {
+    if (
+      packet.t === "MESSAGE_CREATE" &&
+      (this.respondToChannelIds.length > 0 || this.ignoreOtherChannels)
+    ) {
       const message = packet.d as DiscordGatewayMessageData;
-      if (
-        !(
-          message.author.bot ||
-          this.respondToChannelIds.includes(message.channel_id)
-        )
-      ) {
+      // With ignoreOtherChannels, bot messages in other channels are dropped
+      // too, so their channel has to be resolved as well.
+      const needsParent = this.ignoreOtherChannels
+        ? this.isIgnoredChannel(message.guild_id, message.channel_id)
+        : !(
+            message.author.bot ||
+            this.respondToChannelIds.includes(message.channel_id)
+          );
+      if (needsParent) {
         const channel = await client.channels
           .fetch(message.channel_id)
           .catch((error) => {
@@ -2660,6 +2709,17 @@ export class DiscordAdapter implements Adapter<DiscordThreadId, unknown> {
             ...message,
             thread: { id: channel.id, parent_id: channel.parentId },
           };
+        } else if (channel && this.ignoreOtherChannels) {
+          // The webhook side would drop it anyway. When the channel could not
+          // be resolved, forward it and let the webhook side decide.
+          this.logger.debug(
+            "Not forwarding message outside respondToChannelIds",
+            {
+              channelId: message.channel_id,
+              messageId: message.id,
+            }
+          );
+          return;
         }
       }
     }

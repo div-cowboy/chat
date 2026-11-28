@@ -157,6 +157,106 @@ describe("Gateway client configuration", () => {
     await listenerPromise;
   });
 
+  it("does not forward messages outside respondToChannelIds with ignoreOtherChannels", async () => {
+    mockClientInstance.on.mockClear();
+    mockClientInstance.channels.fetch.mockReset();
+    mockClientInstance.channels.fetch.mockImplementation(async (id: string) => {
+      if (id === "unresolvable") {
+        throw new Error("Missing Access");
+      }
+      return {
+        id,
+        parentId: id === "thread789" ? "channel456" : "category1",
+        isThread: () => id.startsWith("thread"),
+      };
+    });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(new Response(null, { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const adapter = createDiscordAdapter({
+      botToken: "test-token",
+      publicKey: "a".repeat(64),
+      applicationId: "test-app-id",
+      logger: mockLogger,
+      respondToChannelIds: ["channel456"],
+      ignoreOtherChannels: true,
+    });
+    await adapter.initialize(createMockChatInstance());
+
+    const controller = new AbortController();
+    let listenerPromise: Promise<unknown> | undefined;
+    await adapter.startGatewayListener(
+      {
+        waitUntil: (promise) => {
+          listenerPromise = promise as Promise<unknown>;
+        },
+      },
+      1000,
+      controller.signal,
+      "https://example.com/webhook"
+    );
+
+    const rawHandler = mockClientInstance.on.mock.calls.find(
+      ([event]) => event === "raw"
+    )?.[1] as (packet: { t: string; d: unknown }) => Promise<void>;
+    const send = (d: Record<string, unknown>) =>
+      rawHandler({ t: "MESSAGE_CREATE", d });
+
+    // Dropped: another channel, a thread of another channel, and a bot
+    // message in another channel.
+    await send({ guild_id: "g1", channel_id: "other", author: { bot: false } });
+    await send({
+      guild_id: "g1",
+      channel_id: "thread000",
+      author: { bot: false },
+    });
+    await send({ guild_id: "g1", channel_id: "other", author: { bot: true } });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Forwarded: the allowlisted channel, its thread, a DM, and a message
+    // whose channel could not be resolved.
+    await send({
+      guild_id: "g1",
+      channel_id: "channel456",
+      author: { bot: false },
+    });
+    await send({
+      guild_id: "g1",
+      channel_id: "thread789",
+      author: { bot: false },
+    });
+    await send({ channel_id: "dm123", author: { bot: false } });
+    await send({
+      guild_id: "g1",
+      channel_id: "unresolvable",
+      author: { bot: false },
+    });
+
+    const forwarded = fetchMock.mock.calls.map(
+      ([, init]) => JSON.parse((init as RequestInit).body as string).data
+    );
+    expect(forwarded).toEqual([
+      { guild_id: "g1", channel_id: "channel456", author: { bot: false } },
+      {
+        guild_id: "g1",
+        channel_id: "thread789",
+        author: { bot: false },
+        thread: { id: "thread789", parent_id: "channel456" },
+      },
+      { channel_id: "dm123", author: { bot: false } },
+      { guild_id: "g1", channel_id: "unresolvable", author: { bot: false } },
+    ]);
+    expect(mockClientInstance.channels.fetch).not.toHaveBeenCalledWith(
+      "channel456"
+    );
+    expect(mockClientInstance.channels.fetch).not.toHaveBeenCalledWith("dm123");
+
+    controller.abort();
+    await listenerPromise;
+  });
+
   it.each([
     { channel: "channel456", thread: false, cyclic: false },
     { channel: "unregistered999", thread: false, cyclic: false },
